@@ -177,7 +177,7 @@ class ByteQueue {
     const end = Date.now() + timeoutMs;
     while (this.buf.length < n) {
       const left = end - Date.now();
-      if (left <= 0) throw new TimeoutError(`応答なし（${timeoutMs} ms）`);
+      if (left <= 0) throw new TimeoutError(`応答なし（${timeoutMs} ms、${this.buf.length} / ${n} バイト受信）`);
       await new Promise(res => {
         const t = setTimeout(() => { if (this.waiter === res) this.waiter = null; res(); }, left);
         this.waiter = () => { clearTimeout(t); res(); };
@@ -261,15 +261,21 @@ class CH340Usb {
     await this.ctrlOut(0x9A, 0x2518, lcr);
   }
 
+  // 受信の要求を常に複数出しておき、CH340 の小さな受信バッファがあふれないようにする
   async readLoop() {
-    while (this.running) {
-      try {
-        const r = await this.dev.transferIn(this.epIn, 64);
+    const DEPTH = 4;
+    const pending = [];
+    try {
+      for (let i = 0; i < DEPTH; i++) pending.push(this.dev.transferIn(this.epIn, 64));
+      while (this.running) {
+        const r = await pending.shift();
+        if (this.running) pending.push(this.dev.transferIn(this.epIn, 64));
         if (r.data && r.data.byteLength) this.q.push(new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength));
-      } catch (e) {
-        if (this.running) { this.running = false; this.onLost && this.onLost(e); }
       }
+    } catch (e) {
+      if (this.running) { this.running = false; this.onLost && this.onLost(e); }
     }
+    for (const p of pending) p.catch(() => {});
   }
 
   async write(bytes) {
@@ -360,6 +366,7 @@ class STM32Loader {
   }
 
   async command(code, what) {
+    this.q.clear();                           // 前の応答の残り（余分なバイト）を捨てる
     await this.port.write(Uint8Array.of(code, code ^ 0xFF));
     await this.ack(1000, what);
   }
@@ -521,15 +528,29 @@ async function flash({ port, queue, bin, entry, token, keepRest, log, progress }
   }
   log(`${size} バイトを書き込み`);
 
-  for (let off = 0; off < size; off += CHUNK) {
-    const len = Math.min(CHUNK, size - off);
-    const got = await bl.readMem(FLASH_BASE + off, len);
+  // 読み出しが途中で欠けたら、少し待って量を減らしてやり直す（256 → 128 → 64 → 32）
+  let readChunk = CHUNK, retries = 0;
+  for (let off = 0; off < size; ) {
+    const len = Math.min(readChunk, size - off);
+    let got;
+    try {
+      got = await bl.readMem(FLASH_BASE + off, len);
+    } catch (e) {
+      if (!(e instanceof TimeoutError) || retries >= 6) throw e;
+      retries++;
+      log(`読み出しが途中で欠けました（${e.message}）。やり直します`, 'warn');
+      if (readChunk > 32) { readChunk /= 2; log(`読み出しの大きさを ${readChunk} バイトに減らします`, 'warn'); }
+      await sleep(300);
+      queue.clear();
+      continue;
+    }
     for (let i = 0; i < len; i++) {
       if (got[i] !== img[off + i]) {
         throw new Error(`照合エラー：0x${(FLASH_BASE + off + i).toString(16)} が一致しません`);
       }
     }
-    progress(70 + 28 * (off + len) / size, `照合中 ${off + len} / ${size} バイト`);
+    off += len;
+    progress(70 + 28 * off / size, `照合中 ${off} / ${size} バイト`);
   }
   log('照合OK', 'ok');
 
