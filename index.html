@@ -126,6 +126,7 @@ summary { cursor: pointer; color: var(--muted); }
         <option value="auto">自動（Android は WebUSB、PC は Web Serial）</option>
         <option value="usb">WebUSB（CH340 をページが直接扱う）</option>
         <option value="serial">Web Serial（OS のドライバを使う）</option>
+        <option value="usball">すべての USB 機器を表示（調査用）</option>
       </select></label>
     </details>
   </section>
@@ -195,11 +196,22 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
  *  Linux の ch341 ドライバと同じ制御転送で、ボーレートとパリティを設定する
  * ====================================================================== */
 class CH340Usb {
-  constructor(queue) { this.q = queue; this.dev = null; this.running = false; }
+  constructor(queue, showAll = false) { this.q = queue; this.dev = null; this.running = false; this.showAll = showAll; }
   get name() { return 'WebUSB'; }
 
+  static describe(d) {
+    const h = (v) => v.toString(16).padStart(4, '0');
+    return `VID ${h(d.vendorId)} / PID ${h(d.productId)}`
+      + (d.manufacturerName ? ` / ${d.manufacturerName}` : '')
+      + (d.productName ? ` / ${d.productName}` : '');
+  }
+
   async open() {
-    this.dev = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x1a86 }] });
+    this.dev = await navigator.usb.requestDevice({ filters: this.showAll ? [] : [{ vendorId: 0x1a86 }] });
+    this.info = CH340Usb.describe(this.dev);
+    if (this.dev.vendorId !== 0x1a86) {
+      throw new Error(`選んだ機器は CH340 系ではありません（${this.info}）`);
+    }
     await this.dev.open();
     if (!this.dev.configuration) await this.dev.selectConfiguration(1);
     const iface = this.dev.configuration.interfaces[0];
@@ -567,13 +579,18 @@ function pickMethod() {
 async function connect() {
   const m = pickMethod();
   if (!m) { log('このブラウザは USB に対応していません', 'err'); return; }
-  if (m === 'usb' && !navigator.usb) { log('このブラウザは WebUSB に対応していません', 'err'); return; }
+  if ((m === 'usb' || m === 'usball') && !navigator.usb) { log('このブラウザは WebUSB に対応していません', 'err'); return; }
   if (m === 'serial' && !navigator.serial) { log('このブラウザは Web Serial に対応していません', 'err'); return; }
-  const port = m === 'usb' ? new CH340Usb(ui.queue) : new WebSerialPort(ui.queue);
+  const port = m === 'serial' ? new WebSerialPort(ui.queue) : new CH340Usb(ui.queue, m === 'usball');
   try {
     await port.open();
   } catch (e) {
-    if (e.name === 'NotFoundError') { log('機器が選ばれませんでした'); return; }
+    if (e.name === 'NotFoundError') {
+      log('機器が選ばれませんでした');
+      if (m !== 'serial') log('一覧が空だった場合：スマホの OTG 設定をオンにし、機器の電源 LED が点くか確認してください。接続方式「すべての USB 機器を表示」で、何か見えるかも確認できます', 'warn');
+      return;
+    }
+    if (port.info) log(`選んだ機器：${port.info}`);
     log(`接続できません：${e.message}`, 'err');
     if (m === 'usb' && !/Android/i.test(navigator.userAgent)) {
       log('PC では OS のドライバが CH340 を使っていることがあります。接続方式を Web Serial にしてください', 'warn');
@@ -588,6 +605,7 @@ async function connect() {
     refresh();
   };
   ui.port = port;
+  if (port.info) log(`選んだ機器：${port.info}`);
   const extra = port.version !== undefined ? `、チップ版 0x${port.version.toString(16)}` : '';
   setStatus($('connStatus'), `接続中（${port.name}${extra}）`, 'ok');
   log(`接続しました（${port.name}${extra}）`, 'ok');
